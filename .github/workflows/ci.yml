@@ -107,7 +107,7 @@ jobs:
     linux:
         name: linux (${{ matrix.config.name }})
         runs-on: ubuntu-latest
-        container: swift:6.3.3
+        container: swift:6.4.3
         strategy:
             fail-fast: false
             matrix:
@@ -128,7 +128,7 @@ jobs:
     linux-embedded:
         name: linux embedded
         runs-on: ubuntu-latest
-        container: swift:6.3.3
+        container: swift:6.4.3
         steps:
             - uses: actions/checkout@v7
             - name: Swift version
@@ -167,7 +167,7 @@ jobs:
         # https://www.swift.org/documentation/articles/wasm-getting-started.html
         name: wasm (${{ matrix.config.name }})
         runs-on: ubuntu-latest
-        container: swift:6.3.3
+        container: swift:6.4.3
         strategy:
             fail-fast: false
             matrix:
