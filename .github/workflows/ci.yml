@@ -12,6 +12,58 @@ concurrency:
     cancel-in-progress: true
 
 jobs:
+    toolchain:
+        # Resolves the newest Swift release from swift.org once, so the Linux containers, the
+        # Windows toolchain, the Android SDK, and the WebAssembly SDK (which must match the
+        # toolchain exactly) all move together without anyone editing this file.
+        name: resolve swift release
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        outputs:
+            version: ${{ steps.resolve.outputs.version }}
+            tag: ${{ steps.resolve.outputs.tag }}
+            branch: ${{ steps.resolve.outputs.branch }}
+            wasm_checksum: ${{ steps.resolve.outputs.wasm_checksum }}
+        steps:
+            - id: resolve
+              shell: python
+              run: |
+                  import json, os, urllib.error, urllib.request
+                  with urllib.request.urlopen("https://www.swift.org/api/v1/install/releases.json", timeout=30) as r:
+                      releases = json.load(r)
+                  def usable(release):
+                      platforms = {p["platform"] for p in release["platforms"]}
+                      return {"wasm-sdk", "Windows", "android-sdk"} <= platforms
+                  def version(release):
+                      return tuple(int(x) for x in release["name"].split("."))
+                  def has_docker_image(release):
+                      # The official swift image ships after swift.org lists a release, so skip a
+                      # release until its container exists.
+                      url = f"https://hub.docker.com/v2/repositories/library/swift/tags/{release['name']}"
+                      try:
+                          with urllib.request.urlopen(url, timeout=30):
+                              return True
+                      except urllib.error.HTTPError as e:
+                          if e.code == 404:
+                              print(f"skipping {release['name']}: no swift:{release['name']} image yet")
+                              return False
+                          raise
+                  candidates = sorted(filter(usable, releases), key=version, reverse=True)
+                  release = next(r for r in candidates if has_docker_image(r))
+                  wasm = next(p for p in release["platforms"] if p["platform"] == "wasm-sdk")
+                  outputs = {
+                      "version": release["name"],
+                      "tag": release["tag"].removeprefix("swift-"),
+                      "branch": release["tag"].removesuffix("-RELEASE").lower() + "-release",
+                      "wasm_checksum": wasm["checksum"],
+                  }
+                  print(outputs)
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                      for k, v in outputs.items():
+                          f.write(f"{k}={v}\n")
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                      f.write(f"Swift {outputs['version']} ({release['tag']})\n")
+
     lint:
         runs-on: macos-latest
         steps:
@@ -106,8 +158,9 @@ jobs:
 
     linux:
         name: linux (${{ matrix.config.name }})
+        needs: toolchain
         runs-on: ubuntu-latest
-        container: swift:6.3.3
+        container: swift:${{ needs.toolchain.outputs.version }}
         strategy:
             fail-fast: false
             matrix:
@@ -127,8 +180,9 @@ jobs:
 
     linux-embedded:
         name: linux embedded
+        needs: toolchain
         runs-on: ubuntu-latest
-        container: swift:6.3.3
+        container: swift:${{ needs.toolchain.outputs.version }}
         steps:
             - uses: actions/checkout@v7
             - name: Swift version
@@ -138,6 +192,7 @@ jobs:
 
     windows:
         name: windows (${{ matrix.config.name }})
+        needs: toolchain
         runs-on: windows-latest
         strategy:
             fail-fast: false
@@ -152,8 +207,8 @@ jobs:
             - name: Install Swift
               uses: compnerd/gha-setup-swift@main
               with:
-                  branch: swift-6.3.3-release
-                  tag: 6.3.3-RELEASE
+                  swift-version: ${{ needs.toolchain.outputs.branch }}
+                  swift-build: ${{ needs.toolchain.outputs.tag }}
             - name: Swift version
               run: swift --version
             - name: Build
@@ -162,12 +217,12 @@ jobs:
               run: swift test --parallel ${{ matrix.config.flags }}
 
     wasm:
-        # The Swift SDK for WebAssembly must match the toolchain version EXACTLY, so the container tag,
-        # the SDK URL, and the --checksum below are a set: when you bump Swift, update all three from
-        # https://www.swift.org/documentation/articles/wasm-getting-started.html
+        # The Swift SDK for WebAssembly must match the toolchain version exactly. The toolchain job
+        # takes the container tag, the SDK URL, and the checksum from the same swift.org release.
         name: wasm (${{ matrix.config.name }})
+        needs: toolchain
         runs-on: ubuntu-latest
-        container: swift:6.3.3
+        container: swift:${{ needs.toolchain.outputs.version }}
         strategy:
             fail-fast: false
             matrix:
@@ -179,18 +234,23 @@ jobs:
         steps:
             - uses: actions/checkout@v7
             - name: Install WebAssembly SDK
+              env:
+                  BRANCH: ${{ needs.toolchain.outputs.branch }}
+                  TAG: swift-${{ needs.toolchain.outputs.tag }}
+                  CHECKSUM: ${{ needs.toolchain.outputs.wasm_checksum }}
               run: |
                   swift sdk install \
-                    https://download.swift.org/swift-6.3.3-release/wasm-sdk/swift-6.3.3-RELEASE/swift-6.3.3-RELEASE_wasm.artifactbundle.tar.gz \
-                    --checksum cabfa08b73bb8ac783927ecd15fa386e99d0c139c5f232445067bcf58379cae7
+                    "https://download.swift.org/$BRANCH/wasm-sdk/$TAG/${TAG}_wasm.artifactbundle.tar.gz" \
+                    --checksum "$CHECKSUM"
                   swift sdk list
             - name: Build
-              run: swift build --swift-sdk swift-6.3.3-RELEASE_wasm ${{ matrix.config.flags }}
+              run: swift build --swift-sdk swift-${{ needs.toolchain.outputs.tag }}_wasm ${{ matrix.config.flags }}
             - name: Test
-              run: swift test --swift-sdk swift-6.3.3-RELEASE_wasm ${{ matrix.config.flags }}
+              run: swift test --swift-sdk swift-${{ needs.toolchain.outputs.tag }}_wasm ${{ matrix.config.flags }}
 
     android:
         name: android (${{ matrix.config.name }})
+        needs: toolchain
         runs-on: ubuntu-latest
         strategy:
             fail-fast: false
@@ -207,6 +267,7 @@ jobs:
               with:
                   # Ubuntu runners low on space causes the emulator to fail to install
                   free-disk-space: true
+                  swift-version: ${{ needs.toolchain.outputs.version }}
                   # Trait selection is resolved at build time, so --disable-default-traits belongs
                   # in swift-build-flags only. swift-test-flags is appended to the compiled xctest
                   # runner binary, which rejects build flags with `Invalid option`.
@@ -217,6 +278,7 @@ jobs:
         if: always()
         runs-on: ubuntu-latest
         needs:
+            - toolchain
             - lint
             - apple
             - macos-spm
