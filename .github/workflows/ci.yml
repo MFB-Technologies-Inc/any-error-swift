@@ -14,10 +14,11 @@ concurrency:
 jobs:
     toolchain:
         # Resolves the newest Swift release from swift.org once, so the Linux containers, the
-        # Windows toolchain, and the WebAssembly SDK (which must match the toolchain exactly)
-        # all move together without anyone editing this file.
+        # Windows toolchain, the Android SDK, and the WebAssembly SDK (which must match the
+        # toolchain exactly) all move together without anyone editing this file.
         name: resolve swift release
         runs-on: ubuntu-latest
+        timeout-minutes: 5
         outputs:
             version: ${{ steps.resolve.outputs.version }}
             tag: ${{ steps.resolve.outputs.tag }}
@@ -27,15 +28,28 @@ jobs:
             - id: resolve
               shell: python
               run: |
-                  import json, os, urllib.request
-                  with urllib.request.urlopen("https://www.swift.org/api/v1/install/releases.json") as r:
+                  import json, os, urllib.error, urllib.request
+                  with urllib.request.urlopen("https://www.swift.org/api/v1/install/releases.json", timeout=30) as r:
                       releases = json.load(r)
                   def usable(release):
                       platforms = {p["platform"] for p in release["platforms"]}
-                      return "wasm-sdk" in platforms and "Windows" in platforms
+                      return {"wasm-sdk", "Windows", "android-sdk"} <= platforms
                   def version(release):
                       return tuple(int(x) for x in release["name"].split("."))
-                  release = max(filter(usable, releases), key=version)
+                  def has_docker_image(release):
+                      # The official swift image ships after swift.org lists a release, so skip a
+                      # release until its container exists.
+                      url = f"https://hub.docker.com/v2/repositories/library/swift/tags/{release['name']}"
+                      try:
+                          with urllib.request.urlopen(url, timeout=30):
+                              return True
+                      except urllib.error.HTTPError as e:
+                          if e.code == 404:
+                              print(f"skipping {release['name']}: no swift:{release['name']} image yet")
+                              return False
+                          raise
+                  candidates = sorted(filter(usable, releases), key=version, reverse=True)
+                  release = next(r for r in candidates if has_docker_image(r))
                   wasm = next(p for p in release["platforms"] if p["platform"] == "wasm-sdk")
                   outputs = {
                       "version": release["name"],
@@ -47,6 +61,8 @@ jobs:
                   with open(os.environ["GITHUB_OUTPUT"], "a") as f:
                       for k, v in outputs.items():
                           f.write(f"{k}={v}\n")
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                      f.write(f"Swift {outputs['version']} ({release['tag']})\n")
 
     lint:
         runs-on: macos-latest
@@ -191,8 +207,8 @@ jobs:
             - name: Install Swift
               uses: compnerd/gha-setup-swift@main
               with:
-                  branch: ${{ needs.toolchain.outputs.branch }}
-                  tag: ${{ needs.toolchain.outputs.tag }}
+                  swift-version: ${{ needs.toolchain.outputs.branch }}
+                  swift-build: ${{ needs.toolchain.outputs.tag }}
             - name: Swift version
               run: swift --version
             - name: Build
@@ -234,6 +250,7 @@ jobs:
 
     android:
         name: android (${{ matrix.config.name }})
+        needs: toolchain
         runs-on: ubuntu-latest
         strategy:
             fail-fast: false
@@ -250,6 +267,7 @@ jobs:
               with:
                   # Ubuntu runners low on space causes the emulator to fail to install
                   free-disk-space: true
+                  swift-version: ${{ needs.toolchain.outputs.version }}
                   # Trait selection is resolved at build time, so --disable-default-traits belongs
                   # in swift-build-flags only. swift-test-flags is appended to the compiled xctest
                   # runner binary, which rejects build flags with `Invalid option`.
